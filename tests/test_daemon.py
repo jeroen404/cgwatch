@@ -7,6 +7,8 @@ configparser.ConfigParser is injected via mock.patch.object instead.
 """
 
 import configparser
+import contextlib
+import io
 import unittest
 from unittest import mock
 
@@ -75,19 +77,26 @@ def _make_raising_sleep(max_calls):
     return _sleep
 
 
-def _make_config():
+def _make_config(follow="false", multiplier="1000"):
+    """`multiplier` defaults to large enough that the process-list refresh
+    branch never triggers during these short tests. `follow` defaults to
+    off so main() never reaches cgwatch.service (the developer's real
+    drop-in directory, systemctl); pass None to leave the [Scopes]
+    section out entirely, as in a config file written by an older version.
+    """
     cp = configparser.ConfigParser()
-    cp.read_dict({
+    sections = {
         "Thresholds": {"warning_percent": "80", "critical_percent": "90", "reset_hysteresis": "5"},
         "Timing": {
             "check_interval_sec": "2",
-            # Large enough that the process-list refresh branch never
-            # triggers during these short tests.
-            "process_list_multiplier": "1000",
+            "process_list_multiplier": multiplier,
             "notification_timeout_ms": "15000",
         },
         "Look": {"myname": "CGWatcherd", "icon": "face-worried-symbolic.symbolic.png"},
-    })
+    }
+    if follow is not None:
+        sections["Scopes"] = {"follow": follow}
+    cp.read_dict(sections)
     return cp
 
 
@@ -258,6 +267,61 @@ class MainLoopIntegrationTests(unittest.TestCase):
         self.assertEqual(title, "Memory limit warning")
         self.assertEqual(kwargs["urgency"], "normal")
         mock_run.assert_not_called()
+
+
+class FollowScopesTests(unittest.TestCase):
+    """main() runs the scope-following sync at startup and on every
+    rescan of the cgroup tree, unless switched off -- and a failure in
+    it never stops the notification loop."""
+
+    def _run(self, cfg, sync, sleeps=2):
+        cg = FakeCGroup("app-code@xyz.service", short_name="code",
+                        current="100", limit="1000", percents=[10.0] * sleeps)
+        fake_tree = _FakeTree([cg])
+        out = io.StringIO()
+        with mock.patch.object(daemon, "load_config", return_value=cfg), \
+             mock.patch.object(daemon, "CGroupTree", return_value=fake_tree), \
+             mock.patch.object(daemon, "send_notification"), \
+             mock.patch.object(daemon.service, "sync_followed_scopes", sync), \
+             mock.patch.object(daemon.time, "sleep", side_effect=_make_raising_sleep(sleeps)), \
+             contextlib.redirect_stdout(out):
+            with self.assertRaises(_StopLoop):
+                daemon.main()
+        return fake_tree, out.getvalue()
+
+    def test_sync_runs_at_startup_and_on_each_rescan(self):
+        sync = mock.MagicMock(return_value=[])
+        # multiplier 1: the second loop iteration is a rescan.
+        fake_tree, _ = self._run(_make_config(follow="true", multiplier="1"), sync)
+        self.assertEqual(sync.call_args_list, [mock.call(fake_tree), mock.call(fake_tree)])
+
+    def test_no_rescan_means_only_the_startup_sync(self):
+        sync = mock.MagicMock(return_value=[])
+        self._run(_make_config(follow="true"), sync)
+        sync.assert_called_once()
+
+    def test_off_switch(self):
+        sync = mock.MagicMock(return_value=[])
+        self._run(_make_config(follow="false", multiplier="1"), sync)
+        sync.assert_not_called()
+
+    def test_config_without_the_section_defaults_to_on(self):
+        sync = mock.MagicMock(return_value=[])
+        self._run(_make_config(follow=None), sync)
+        sync.assert_called_once()
+
+    def test_changes_are_logged(self):
+        sync = mock.MagicMock(return_value=["app-esc-1.scope: MemoryMax=10G CPUQuota=max, following app-pen@a.service"])
+        _, out = self._run(_make_config(follow="true"), sync, sleeps=1)
+        self.assertIn("Follow: app-esc-1.scope: MemoryMax=10G", out)
+
+    def test_a_failing_sync_does_not_stop_the_loop(self):
+        sync = mock.MagicMock(side_effect=RuntimeError("systemd went away"))
+        # Reaching _StopLoop (asserted in _run) means the loop outlived
+        # both failing calls.
+        _, out = self._run(_make_config(follow="true", multiplier="1"), sync)
+        self.assertEqual(sync.call_count, 2)
+        self.assertIn("Error following scopes: systemd went away", out)
 
 
 if __name__ == "__main__":

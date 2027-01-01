@@ -37,14 +37,18 @@ function firstLine(s, maxLen) {
 // Only unit/mem/cpu (data that round-trips through the helper/cgroup
 // names) get shq()'d below.
 
-// cfg: {helperCommand}. nonce: unique per instance+poll/action, alphanumeric
-// /dash only — dedup-buster for the exec dataengine, which keys sources by
-// the literal command string (two panel instances would otherwise coalesce
-// onto the same DataSource).
-function buildDumpCommand(cfg, nonce) {
+// cfg: {helperCommand}. nonce: unique per widget instance (and stable for its
+// lifetime, see CGWatchApi.qml), alphanumeric/dash only — dedup-buster for
+// the exec dataengine, which keys sources by the literal command string (two
+// panel instances would otherwise coalesce onto the same DataSource).
+// skipCandidates: the routine poll. The add-service candidate list costs the
+// helper a systemctl call plus a unit-file lookup per running unit, and only
+// the Add page shows it -- so it is asked for (skipCandidates false) only
+// while that page is open.
+function buildDumpCommand(cfg, nonce, skipCandidates) {
     var prefix = "CGWATCH_POLL=" + nonce + " ";
     var helper = String((cfg && cfg.helperCommand) || "cgwatch-cli");
-    return prefix + helper + " dump";
+    return prefix + helper + " dump" + (skipCandidates ? " --no-candidates" : "");
 }
 
 // mem/cpu: raw user-typed strings, or "" / null / undefined to leave that
@@ -239,6 +243,7 @@ function computeRows(dumpData, prevSamples, cfg) {
             memory_percent: numOr(cg.memory_percent, 0),
             memory_effective: numOr(cg.memory_effective, 0),
             memory_cache: numOr(cg.memory_cache, 0),
+            memory_lazyfree: numOr(cg.memory_lazyfree, 0),
             cpu_quota_percent: (cg.cpu_quota_percent === null || cg.cpu_quota_percent === undefined) ? -1 : numOr(cg.cpu_quota_percent, -1),
             usage_usec: cur.usage_usec,
             nr_periods: cur.nr_periods,
@@ -313,6 +318,21 @@ function memSevName(pct, cfg) {
 
 // ------------------------------------------------------------- formatting
 
+// Collapse an instance's uuid/pid for display, e.g.
+// "app-foo@1234abcd.service" -> "app-foo@….service" and
+// "app-foo-1234.scope" -> "app-foo-….scope". Mirrors display_unit() in
+// cgwatch/service.py (the TUI's add-service list).
+function collapseUnit(name) {
+    var n = String(name === undefined || name === null ? "" : name);
+    var at = n.indexOf("@");
+    if (at !== -1 && n.slice(-8) === ".service")
+        return n.slice(0, at + 1) + "….service";
+    var m = /^(.+-)\d+\.scope$/.exec(n);
+    if (m)
+        return m[1] + "….scope";
+    return n;
+}
+
 // Decimal (SI, base-1000) byte formatting, matching python humanize's
 // naturalsize(value) default (binary=False, format="%.1f"):
 //   naturalsize(0)          -> "0 Bytes"
@@ -341,6 +361,18 @@ function humanBytes(bytes) {
     return val.toFixed(1) + " " + suffix;
 }
 
+// Tooltip for a row's memory line: what the kernel charges the cgroup in
+// total, and how much of that the figure on the row leaves out because the
+// kernel can take it back for free -- page cache, and memory the app has
+// already handed back lazily (MADV_FREE). The lazy part is only mentioned
+// when there is any: most apps never have it.
+function memoryBreakdown(current, cache, lazyfree) {
+    var parts = humanBytes(cache) + " cache";
+    if (numOr(lazyfree, 0) > 0)
+        parts += ", " + humanBytes(lazyfree) + " lazily freed";
+    return humanBytes(current) + " total (" + parts + ")";
+}
+
 // node test harness support (harmless under QML: `module` is undefined there)
 if (typeof module !== "undefined" && module.exports) {
     module.exports = {
@@ -359,6 +391,8 @@ if (typeof module !== "undefined" && module.exports) {
         computeRows: computeRows,
         bucketize: bucketize,
         memSevName: memSevName,
-        humanBytes: humanBytes
+        collapseUnit: collapseUnit,
+        humanBytes: humanBytes,
+        memoryBreakdown: memoryBreakdown
     };
 }

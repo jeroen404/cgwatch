@@ -4,6 +4,7 @@ import time
 import subprocess
 from collections import defaultdict
 
+from cgwatch import service
 from cgwatch.cgroup import CGroupTree, CGroup
 from cgwatch.config import CONFIG_DIR, load_ini_config
 import humanize
@@ -37,6 +38,9 @@ def load_config():
             'Look': {
                 'myname': DEFAULT_MYNAME,
                 'icon': DEFAULT_ICON
+            },
+            'Scopes': {
+                'follow': 'true'
             },
         },
         on_read_error=_on_read_error,
@@ -80,6 +84,18 @@ def _maybe_notify(cg, mem_percent, last_notified, reset_hysteresis, title, urgen
         )
 
 
+def _follow_scopes(tree):
+    """Give every penned service's escaped scope the service's limits
+    (see the "following" section of cgwatch/service.py), logging each
+    change. A failure here must never take the notification loop down.
+    """
+    try:
+        for line in service.sync_followed_scopes(tree):
+            print(f"Follow: {line}", flush=True)
+    except Exception as e:
+        print(f"Error following scopes: {e}", flush=True)
+
+
 def main():
     config = load_config()
     PERCENT_WARNING_THRESHOLD = config.getint('Thresholds', 'warning_percent')
@@ -93,14 +109,22 @@ def main():
     MYNAME = config.get('Look', 'myname')
     ICON = config.get('Look', 'icon')
 
+    FOLLOW_SCOPES = config.getboolean('Scopes', 'follow', fallback=True)
+
     user_tree = CGroupTree("user.slice")
     while True:
         process_list_counter = INTERVAL_PROCESS_LIST_MULTIPLIER
+        # Before reading the limited list, so a scope that just got its
+        # limit this way is watched for notifications like any other.
+        if FOLLOW_SCOPES:
+            _follow_scopes(user_tree)
         memory_limited_cgroups = user_tree.get_memory_limited_cgroups()
         last_notified = defaultdict(lambda: 0)  # cgroup name -> last notified percent
         while True:
             if process_list_counter == 0:
                 user_tree.update_tree()
+                if FOLLOW_SCOPES:
+                    _follow_scopes(user_tree)
                 memory_limited_cgroups: list[CGroup] = user_tree.get_memory_limited_cgroups()
                 process_list_counter = INTERVAL_PROCESS_LIST_MULTIPLIER
             for cg in memory_limited_cgroups:

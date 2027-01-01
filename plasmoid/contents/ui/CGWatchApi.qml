@@ -21,7 +21,10 @@ import "logic.js" as Logic
 // meta-object property every 2s; after hours the O(N) toMetaObject()
 // rebuild on each connect/disconnect pegged plasmashell's main thread at
 // 100% CPU (confirmed via gdb + an A/B DataSource repro). A stable key
-// keeps the source set at size 1, so connect/reconnect stays O(1).
+// keeps the source set small and fixed, so connect/reconnect stays O(1):
+// per instance there are exactly two poll strings (dump with and without
+// "--no-candidates", see poll()) plus whatever apply/unlimit commands the
+// user actually issues.
 Item {
     id: api
 
@@ -54,12 +57,14 @@ Item {
     }
 
     // Returns false when a poll is already in flight (caller decides to skip
-    // or abort()+poll() again).
-    function poll() {
+    // or abort()+poll() again). withCandidates: also ask the helper for the
+    // add-service candidate list (main.qml passes true only while the Add
+    // page is showing); the routine poll skips it.
+    function poll(withCandidates) {
         if (currentPollCmd !== "")
             return false
         var nonce = instanceToken + "-p"
-        currentPollCmd = Logic.buildDumpCommand(cfgLogic(), nonce)
+        currentPollCmd = Logic.buildDumpCommand(cfgLogic(), nonce, !withCandidates)
         pollWatchdog.interval = (Math.max(1, requestTimeout) + 5) * 1000
         pollWatchdog.restart()
         dumpSource.connectSource(currentPollCmd)

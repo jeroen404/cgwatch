@@ -6,9 +6,9 @@ import org.kde.kirigami as Kirigami
 import "logic.js" as Logic
 
 // Add-service flow (plan §2/§4, mirrors tui.py's AddServiceModal): a
-// candidate picker (running-but-unlimited services from the last dump's
-// `candidates`, main.qml property) plus manual Unit/MemoryMax/CPUQuota
-// entry. All validation lives in cgwatch-cli -- this page only surfaces
+// candidate picker (running-but-unlimited services and scopes from the
+// dump's `candidates`, which main.qml only requests while this page is on
+// screen) plus manual Unit/MemoryMax/CPUQuota entry. All validation lives in cgwatch-cli -- this page only surfaces
 // its `messages` verbatim on failure, it never second-guesses the input.
 Item {
     id: addPage
@@ -19,16 +19,6 @@ Item {
 
     readonly property bool busy: rootItem.actionInFlight
                                   && rootItem.pendingActionKey === rootItem.addPageContextKey
-
-    // TUI parity (AddServiceModal.compose): collapse a template instance's
-    // UUID for display, e.g. "app-foo@1234abcd.service" -> "app-foo@….service"
-    function collapseUnit(name) {
-        var n = String(name || "")
-        var at = n.indexOf("@")
-        if (at !== -1 && n.slice(-8) === ".service")
-            return n.slice(0, at + 1) + "….service"
-        return n
-    }
 
     function reset() {
         unitField.text = ""
@@ -78,7 +68,7 @@ Item {
 
         PlasmaComponents.Label {
             Layout.fillWidth: true
-            text: "Pick a running service, or type a unit below:"
+            text: "Pick a running service or scope, or type a unit below:"
             wrapMode: Text.WordWrap
             font.pixelSize: Kirigami.Theme.smallFont.pixelSize
             color: Kirigami.Theme.disabledTextColor
@@ -126,7 +116,7 @@ Item {
                             PlasmaComponents.Label {
                                 Layout.fillWidth: true
                                 elide: Text.ElideMiddle
-                                text: addPage.collapseUnit(model.unit)
+                                text: Logic.collapseUnit(model.unit)
                             }
                             PlasmaComponents.Label {
                                 text: Logic.humanBytes(model.memory_current)
@@ -148,8 +138,9 @@ Item {
                     anchors.centerIn: parent
                     width: parent.width - Kirigami.Units.gridUnit * 2
                     visible: candidateList.count === 0
-                    icon.name: "checkmark"
-                    text: "No unlimited running services"
+                    icon.name: rootItem.candidatesLoaded ? "checkmark" : "view-refresh"
+                    text: rootItem.candidatesLoaded ? "No unlimited running services"
+                                                    : "Loading…"
                 }
             }
         }
@@ -161,7 +152,7 @@ Item {
                 id: unitField
                 Kirigami.FormData.label: "Unit:"
                 Layout.fillWidth: true
-                placeholderText: "e.g. app-foo@.service"
+                placeholderText: "e.g. app-foo@.service or app-foo-.scope"
                 enabled: !addPage.busy
             }
             PlasmaComponents.TextField {

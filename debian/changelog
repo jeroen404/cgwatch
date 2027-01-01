@@ -1,3 +1,47 @@
+cgwatch (0.5.0-1) UNRELEASED; urgency=medium
+
+  * Limits now reach apps that leave their service. Chrome and everything
+    built on it (Signal, Slack, Spotify, ...) move their main process out of
+    the app-<name>@<id>.service the desktop started them in, into a scope of
+    their own (app-com.google.Chrome-<pid>.scope), where a limit on the
+    service did not apply -- for Chrome that was the whole browser. A limited
+    service's MemoryMax/CPUQuota is now copied onto that scope ("following"):
+    when a limit is saved, and by cgwatcherd for apps started later, at its
+    next rescan. Followed scopes show up as their own row, named after the
+    app ("google-chrome (scope)").
+  * NOTE: cgwatcherd now changes limits, where it used to only notify. It
+    only ever copies a limit you set on a service onto that service's own
+    escaped scope. Switch it off with "follow = false" under a new [Scopes]
+    section in cgwatcherd.ini. Service and scope each get their own copy of
+    the limit, so such an app can use up to twice the number.
+  * Scopes can be limited like services, in the TUI, the widget and
+    cgwatch-cli. Their drop-in goes under systemd's prefix form
+    (app-foo-.scope.d/) with a [Scope] section. Editing a scope row
+    previously wrote a [Service] section, which systemd ignores for scopes.
+  * Plasma widget: the add-service candidate list is only built while the
+    Add page is open (cgwatch-cli dump --no-candidates otherwise), instead of
+    on every poll.
+  * Walking the cgroup tree no longer stat()s every file in every cgroup
+    directory. Together with the previous item a routine widget poll costs
+    about half the CPU; the daemon and the TUI get the faster walk too.
+  * Memory pressure % counts shared memory again. 0.4.0 subtracted all of
+    memory.stat's "file" as reclaimable cache, but that figure includes tmpfs
+    and shared memory (shmem), which the kernel cannot drop. An app holding a
+    lot of shared memory read too low and would have been warned about late.
+    The cache figure is now file - shmem, in the daemon, TUI and widget
+    (including the "cache" number in the widget tooltip).
+  * Memory pressure % no longer counts memory an app has already handed back
+    to the kernel with MADV_FREE (a long-running Firefox holds gigabytes of
+    it). The kernel takes that back first and for free, like page cache. The
+    cgroup counters cannot tell it apart from freed pages the app has since
+    reused, so it is read from /proc/<pid>/smaps_rollup: only for an app
+    where it could be 1% of the limit or more, at most once a minute, cached
+    in $XDG_RUNTIME_DIR/cgwatch/. That costs about half a second of CPU per
+    minute for a 15 GiB Firefox and nothing for apps that do not use
+    MADV_FREE. The widget tooltip shows the amount as "lazily freed".
+
+ -- Jeroen <jeroen@404.eu>  Thu, 31 Dec 2026 11:09:48 +0100
+
 cgwatch (0.4.0-1) UNRELEASED; urgency=medium
 
   * Memory pressure % now excludes reclaimable page cache. Previously the

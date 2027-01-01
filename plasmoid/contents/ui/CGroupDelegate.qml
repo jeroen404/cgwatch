@@ -172,8 +172,9 @@ Item {
                     color: Kirigami.Theme.disabledTextColor
 
                     HoverHandler { id: memoryHover }
-                    PlasmaComponents.ToolTip.text: Logic.humanBytes(model.memory_current) + " total ("
-                                                   + Logic.humanBytes(model.memory_cache) + " cache)"
+                    PlasmaComponents.ToolTip.text: Logic.memoryBreakdown(model.memory_current,
+                                                                         model.memory_cache,
+                                                                         model.memory_lazyfree)
                     PlasmaComponents.ToolTip.visible: memoryHover.hovered
                     PlasmaComponents.ToolTip.delay: Kirigami.Units.toolTipDelay
                 }

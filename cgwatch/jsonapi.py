@@ -4,7 +4,9 @@
 This module backs the KDE Plasma widget (``plasmoid/``): every
 invocation does one thing (dump the current state, apply new limits,
 or clear limits) and prints exactly one JSON object to stdout, then
-exits. It never talks to Textual/humanize — formatting for a UI is the
+exits. ``dump --no-candidates`` leaves out the add-service candidate
+list (and the work of building it): the widget polls that way and only
+asks for candidates while its Add page is open. It never talks to Textual/humanize — formatting for a UI is the
 caller's job (``logic.js`` in the plasmoid). Only stdlib plus
 ``cgwatch.cgroup``/``cgwatch.service`` may be imported here.
 
@@ -68,6 +70,7 @@ def _cgroup_entry(cg) -> dict:
         "memory_current": int(cg.get_current_memory_usage()),
         "memory_effective": cg.get_effective_memory_usage(),
         "memory_cache": cg.get_memory_cache(),
+        "memory_lazyfree": cg.get_memory_lazyfree(),
         "memory_max": memory_max,
         "memory_percent": cg.get_percent_memory_usage(),
         "cpu_quota_percent": cpu_quota_percent,
@@ -85,7 +88,7 @@ def _dump_error(kind: str, message: str) -> dict:
     }
 
 
-def _dump() -> dict:
+def _dump(include_candidates: bool = True) -> dict:
     try:
         tree = CGroupTree("user.slice")
         cgroups = []
@@ -97,17 +100,21 @@ def _dump() -> dict:
                 # exited between listdir and read) shouldn't blank the
                 # whole dump -- just skip that entry.
                 continue
-        candidates = service.candidate_services(tree)
+        candidates = service.candidate_services(tree) if include_candidates else None
     except Exception as e:  # defense in depth: sysfs surprises shouldn't crash
         return _dump_error("cgroups-unavailable", str(e))
-    return {
+    result = {
         "schema": SCHEMA_VERSION,
         "kind": "dump",
         "ok": True,
         "ts_ms": int(time.time() * 1000),
         "cgroups": cgroups,
-        "candidates": candidates,
     }
+    if candidates is not None:
+        # Key absent (not empty) when not asked for, so a consumer can tell
+        # "no candidates" from "did not look".
+        result["candidates"] = candidates
+    return result
 
 
 # --- apply / unlimit ---------------------------------------------------
@@ -188,10 +195,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("dump", help="Dump limited cgroups + add-service candidates as JSON.")
+    dump_p = sub.add_parser("dump", help="Dump limited cgroups + add-service candidates as JSON.")
+    dump_p.add_argument(
+        "--no-candidates", action="store_true", default=False,
+        help="Leave out the add-service candidate list (cheaper; for routine polling).",
+    )
 
     apply_p = sub.add_parser("apply", help="Apply MemoryMax/CPUQuota limits to a unit.")
-    apply_p.add_argument("unit", help="Unit or template name, e.g. app-foo@.service")
+    apply_p.add_argument("unit", help="Unit or template name, e.g. app-foo@.service or app-foo-.scope")
     apply_p.add_argument("--mem", default=None, help="MemoryMax value, e.g. 2G, 500M, max")
     apply_p.add_argument("--cpu", default=None, help="CPUQuota value, e.g. 200%%, max")
     apply_p.add_argument(
@@ -212,7 +223,7 @@ def main(argv: list[str] | None = None) -> int | None:
 
     try:
         if args.command == "dump":
-            result = _dump()
+            result = _dump(include_candidates=not args.no_candidates)
         elif args.command == "apply":
             result = _cmd_apply(args)
         elif args.command == "unlimit":

@@ -449,15 +449,11 @@ class AddServiceModal(CGModalScreen):
                 mem = humanize.naturalsize(int(cg.get_current_memory_usage()))
             else:
                 mem = ""
-            display = name
-            at = name.find("@")
-            if at != -1 and name.endswith(".service"):
-                display = name[:at + 1] + "….service"
-            label = f"{mem:>{MEM_COL}}  {display}"
+            label = f"{mem:>{MEM_COL}}  {svc.display_unit(name)}"
             options.append(Option(label, id=name))
         with Vertical(id="add-box"):
             yield Static("Add service", id="add-title")
-            yield Static("Pick a running service (or type one below):",
+            yield Static("Pick a running service or scope (or type a unit below):",
                          classes="edit-sub")
             yield OptionList(*options, id="add-list")
             with Horizontal(classes="edit-row"):
@@ -484,8 +480,9 @@ class AddServiceModal(CGModalScreen):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         # Populate the manual-entry field with the TEMPLATE form
-        # (stripped of any instance UUID) so what the user sees matches
-        # the drop-in file path that actually gets written.
+        # (stripped of any instance UUID, or a scope's pid) so what the
+        # user sees matches the drop-in file path that actually gets
+        # written.
         instance = event.option.id or ""
         self.query_one("#add-unit", Input).value = svc.cgroup_name_to_unit(instance)
         self.query_one("#add-mem", Input).focus()

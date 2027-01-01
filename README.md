@@ -21,12 +21,66 @@ services/scopes (so they can be discovered and controlled with
 The TUI also needs a recent `textual` version. It works with Debian 13's
 package, but not with the older Debian 12 package.
 
+# Install
+
+Every release is published as a `.deb`, built on Debian 13, in a small apt
+repository:
+
+```shell
+echo "deb [trusted=yes] https://jeroen404.github.io/cgwatch ./" | sudo tee /etc/apt/sources.list.d/cgwatch.list
+sudo apt update
+sudo apt install cgwatch
+```
+
+The repository is not signed. `trusted=yes` tells apt to accept it without
+checking a signature, so you are relying on HTTPS and GitHub Pages alone.
+
+The package holds the daemon (`cgwatcherd`), the TUI (`cgwatcher`), the Plasma
+widget and its helper (`cgwatch-cli`). It does not start the daemon, which
+runs per user:
+
+```shell
+systemctl --user enable --now cgwatcherd.service
+```
+
+An upgrade does not restart what is already running. To get the new version:
+
+```shell
+systemctl --user restart cgwatcherd.service
+systemctl --user restart plasma-plasmashell.service   # only if you use the widget
+```
+
+The `.deb` files of the three latest releases are also on the
+[releases page](https://github.com/jeroen404/cgwatch/releases). To run from a
+checkout instead, see [Install daemon](#install-daemon) and the widget's
+[Install](#install-1).
+
 # Daemon
 ## Notification Popup
 
 Gives a warning when apps are using too much memory.
 
 ![Notification Popup](doc/popup.png)
+
+## What counts as used memory
+
+The percentage in the notifications, the TUI and the widget is the memory the
+app could not do without, against its limit. That is everything the kernel
+charges to the app's cgroup (`memory.current`), minus what the kernel takes
+back for free the moment the app runs short:
+
+- page cache: files the app read or wrote. Not tmpfs or shared memory, which
+  cannot be dropped and stay counted.
+- memory the app has already handed back with `MADV_FREE` and the kernel has
+  not collected yet. A long-running Firefox holds gigabytes of this.
+
+The second one is expensive to measure: the cgroup's own counters cannot tell
+it apart from freed pages the app has since reused, so it has to be read from
+every process (`/proc/<pid>/smaps_rollup`). cgwatch does that only for an app
+where it could amount to 1% of the limit or more, and then at most once a
+minute, which costs about half a second of CPU for a 15 GiB Firefox. In
+between, that part of the figure is up to a minute old. Hover the memory line
+in the widget to see the breakdown.
 
 ## Install daemon
 
@@ -63,6 +117,9 @@ notification_timeout_ms = 15000
 [Look]
 myname = CGWatcherd
 icon = face-worried-symbolic.symbolic.png
+
+[Scopes]
+follow = true
 ```
 
 `warning_percent`: send a normal warning notification when a limited app reaches this percentage of its `MemoryMax`.
@@ -80,6 +137,11 @@ icon = face-worried-symbolic.symbolic.png
 `myname`: application name shown in the desktop notification.
 
 `icon`: icon name or icon path passed to `notify-send` for the notification.
+
+`follow`: also limit the scope a limited app moved its main process into (see
+[Apps that leave their service](#apps-that-leave-their-service)). Set to
+`false` to make the daemon notify only and never change a limit. A config file
+written by an older version has no `[Scopes]` section; that means `true`.
 
 
 
@@ -119,6 +181,38 @@ immediately on the running instance via `systemctl --user set-property`.
 The `zz-` prefix ensures they override any other drop-ins in the same
 directory without touching those files.
 
+Scopes can be limited the same way as services. A scope named after a pid
+(`app-org.kde.konsole-12345.scope`) is stored under systemd's prefix form,
+`app-org.kde.konsole-.scope.d/zz-cgwatch.conf`, so the limit applies to
+every such scope, including ones started later. In the list a scope is
+shown as `name (scope)`.
+
+## Apps that leave their service
+
+Chrome and apps built on it (seen with Signal, Slack and Spotify) are
+started by the desktop as `app-<name>@<id>.service`, and then move their
+main process into a scope they create themselves, such as
+`app-com.google.Chrome-<pid>.scope`. A limit on the service alone does not
+cover what runs there. For Chrome that is the whole browser.
+
+cgwatch handles this by *following*: when a service you limited has its main
+process in such a scope, the scope gets the same MemoryMax and CPUQuota as
+the service. It appears in the list as its own row, named after the app
+(`google-chrome (scope)`), and changes whenever you change or remove the
+service's limit.
+
+- It happens when you save a limit, and for apps started later from
+  `cgwatcherd`, at its next rescan (every `check_interval_sec *
+  process_list_multiplier` seconds, 10 by default). Until then a freshly
+  started app's scope is not limited, and without the daemon running nothing
+  follows new starts.
+- Service and scope are two cgroups, each with its own copy of the limit: an
+  app that fills both can use up to twice the number you set.
+- To size a followed scope differently, edit its row. It then has a limit of
+  its own (stored like any other scope's) and is no longer changed by
+  following; "unlimit" on that row returns it to following.
+- A scope that already has a limit cgwatch did not set is never touched.
+
 The TUI config file is `~/.config/cgwatch/cgwatch.ini` and is created on first
 run if it does not already exist. Optional settings:
 
@@ -146,6 +240,9 @@ It talks to a small stateless helper, `cgwatch-cli` (`cgwatch/jsonapi.py`),
 run on a timer — the widget itself never touches systemd/cgroups directly.
 
 ## Install
+
+The Debian package already installs the widget for every user. From a
+checkout:
 
 ```shell
 ./plasmoid/install.sh          # copy install
@@ -180,16 +277,18 @@ names in the popup and the panel's throttle badge.
 ## Mock mode (no live systemd session needed)
 
 Point **Helper command** at the bundled mock script and drive it with a
-scenario file:
+scenario file. The script answers from `plasmoid/fixtures/`, so it only works
+from a checkout (the Debian package does not ship it):
 
 ```shell
 # Helper command (widget settings): /path/to/cgwatch/plasmoid/tools/mock-cgwatch-cli.sh
+mkdir -p ~/.cache/cgwatch
 echo critical > ~/.cache/cgwatch/scenario
 ```
 
 Scenarios: `calm`, `warning`, `critical`, `throttled`, `many`, `fail`
 (simulated crash), `missing` (simulated missing helper), `badjson`,
-`applyfail`/`applywarn` (`apply` action outcomes — `unlimit` always
+`applyfail` and `applywarn` (`apply` action outcomes; `unlimit` always
 succeeds in mock mode). Unset/unknown falls back to `calm`.
 
 # Build

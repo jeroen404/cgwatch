@@ -129,5 +129,43 @@ class EditLimitsModalSaveTests(unittest.IsolatedAsyncioTestCase):
                 )
 
 
+class ScopeRowsTests(unittest.IsolatedAsyncioTestCase):
+    """Scopes go through the same list and add-service modal as services:
+    a limited scope gets a row (tagged as a scope), an unlimited running
+    one is offered with its pid collapsed, and picking it fills in the
+    dash-prefix name its drop-in goes under."""
+
+    async def test_scope_row_and_add_modal_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_cgroup(root, "app-penned-66.scope",
+                          memory_max=str(1000 * 1024 * 1024), memory_current="0")
+            _write_cgroup(root, "app-chrome-55.scope", memory_current="70000")
+            with mock.patch.object(cgroup, "SYSFS_CGROUP_PATH", str(root)), \
+                 mock.patch.object(tui.svc, "list_running_units",
+                                   lambda: ["app-penned-66.scope", "app-chrome-55.scope"]):
+                app = tui.CGroupWatcherApp(config={})
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+                    names = [str(w.render()) for w in app.query(tui.CGroupName)]
+                    self.assertEqual(names, ["penned (scope)"])
+
+                    await pilot.press("a")  # opens AddServiceModal
+                    await pilot.pause()
+                    options = app.query_one("#add-list", tui.OptionList)
+                    self.assertEqual(options.option_count, 1)
+                    option = options.get_option_at_index(0)
+                    self.assertEqual(option.id, "app-chrome-55.scope")
+                    self.assertIn("app-chrome-….scope", str(option.prompt))
+
+                    options.focus()
+                    await pilot.pause()
+                    await pilot.press("enter")  # pick it
+                    await pilot.pause()
+                    self.assertEqual(
+                        app.query_one("#add-unit", tui.Input).value, "app-chrome-.scope",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

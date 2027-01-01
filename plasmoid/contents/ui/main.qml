@@ -39,7 +39,7 @@ PlasmoidItem {
     property bool addPageOpen: false
 
     // ---------------------------------------------------- action routing
-    // candidates: raw `candidates[]` from the last successful dump
+    // candidates: raw `candidates[]` from the last dump that carried them
     // (unit/template/description/memory_current). Mirrored into
     // candidatesModel (below) via rebuildCandidates() -- AddServicePage's
     // ListView binds to candidatesListModel, never to this raw array, so a
@@ -47,10 +47,20 @@ PlasmoidItem {
     // its scroll position/selection.
     property var lastCandidates: []
 
+    // The helper only builds the candidate list when asked (it costs a
+    // systemctl call and a unit-file lookup per running unit), and the
+    // only thing that shows it is the Add page -- so polls ask for it only
+    // while that page is actually on screen. addPageOpen alone is not
+    // enough: it survives the popup being closed.
+    readonly property bool wantCandidates: root.addPageOpen && root.expanded
+    // False from the moment the Add page comes on screen until the first
+    // dump with candidates arrives (AddServicePage shows "Loading…").
+    property bool candidatesLoaded: false
+
     readonly property bool actionInFlight: api.actionInFlight
     // Sentinel pendingActionKey for the add-service page -- never a real
-    // model.key (always a cgroup dir name, which always contains
-    // ".service").
+    // model.key (always a cgroup dir name, i.e. a unit name ending in
+    // ".service"/".scope"/".slice").
     readonly property string addPageContextKey: "__add__"
     // ctxKey snapshot of which row/page asked for the in-flight/just-
     // finished action, taken at request time and passed in explicitly by
@@ -161,11 +171,11 @@ PlasmoidItem {
         onActionFinished: function (result) { root.handleActionFinished(result) }
     }
 
-    function startPoll() { api.poll() }
+    function startPoll() { api.poll(wantCandidates) }
 
     function refreshNow() {
         api.abort()
-        api.poll()
+        api.poll(wantCandidates)
     }
 
     function processPoll(result) {
@@ -187,7 +197,15 @@ PlasmoidItem {
             throttleActive = true
             throttleHoldTimer.restart()
         }
-        rebuildCandidates((result.data && result.data.candidates) || [])
+        // Present only in a dump that was asked for them (wantCandidates
+        // at the time the poll started). The first one after the Add page
+        // came on screen is applied unconditionally; after that the usual
+        // structural freeze in rebuildCandidates() applies.
+        var cands = result.data && result.data.candidates
+        if (Array.isArray(cands)) {
+            rebuildCandidates(cands, !candidatesLoaded)
+            candidatesLoaded = true
+        }
         firstPollDone = true
         lastSuccessTs = Date.now()
         errorKind = ""
@@ -263,8 +281,8 @@ PlasmoidItem {
     // would reset AddServicePage's ListView scroll position/selection.
     //
     // force=true bypasses both the no-op skip and the addPageOpen freeze
-    // guard below; used only by onAddPageOpenChanged to take one fresh
-    // snapshot right as the page opens, before it starts freezing.
+    // guard below; used only by processPoll() for the first candidates
+    // that arrive after the page opens, before it starts freezing.
     function rebuildCandidates(list, force) {
         lastCandidates = list
         var sig = JSON.stringify(list.map(function (c) { return c.unit }))
@@ -304,12 +322,17 @@ PlasmoidItem {
             candidatesModel.append(list[k])
     }
 
-    // One fresh full rebuild right as the add page opens, so it shows
-    // current candidates before rebuildCandidates() starts freezing
-    // structural changes for the rest of the time it stays open.
-    onAddPageOpenChanged: {
-        if (addPageOpen)
-            rebuildCandidates(lastCandidates, true)
+    // The Add page just came on screen: whatever candidates are in the
+    // model are from the last time it was open, so drop them and fetch a
+    // fresh list right away rather than on the next timer tick.
+    onWantCandidatesChanged: {
+        if (!wantCandidates)
+            return
+        candidatesLoaded = false
+        lastCandidates = []
+        lastCandidatesSignature = ""
+        candidatesModel.clear()
+        refreshNow()
     }
 
     function updateStale() {

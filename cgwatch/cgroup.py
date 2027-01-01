@@ -1,6 +1,56 @@
 import os
+import re
+
+from cgwatch import lazyfree
 
 SYSFS_CGROUP_PATH = "/sys/fs/cgroup"
+
+_MEMORY_STAT_KEYS = ("file", "shmem", "inactive_file", "active_file")
+
+# Lazily freed memory is only measured for a cgroup where it could amount to
+# at least this share of the memory limit: the measurement is expensive.
+LAZYFREE_MIN_PERCENT = 1
+
+# Extended attribute cgwatch.service puts on a scope's cgroup directory when
+# it limits that scope on behalf of a service (a "followed" scope: the
+# service's main process moved itself into it). The value is the owning
+# service's template unit name. Read here only to label the scope after the
+# app the user actually penned.
+OWNER_XATTR = "user.cgwatch_owner"
+
+# "app-foo-1234.scope", or its drop-in prefix form "app-foo-.scope": a scope
+# whose last dash-separated segment is a pid (or was, before it was cut off).
+_SCOPE_INSTANCE_RE = re.compile(r"^(.+)-\d*\.scope$")
+
+
+def _list_child_dirs(path):
+    """Names of the directories directly under `path`.
+
+    os.scandir reports the entry type straight from the directory listing,
+    so this costs no stat() per entry -- a cgroup directory holds ~60 files
+    next to its child cgroups, and listdir()+isdir() over a whole user.slice
+    was the single most expensive part of every poll.
+    """
+    with os.scandir(path) as entries:
+        return [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+
+def short_unit_name(name):
+    """Human-sized name for a unit or cgroup directory name.
+
+    ``app-firefox\\x2desr@<uuid>.service`` -> ``firefox-esr`` (the same for
+    the ``@.service`` template form); ``app-com.google.Chrome-1234.scope`` ->
+    ``com.google.Chrome`` (the same for the ``-.scope`` prefix form).
+    """
+    if name.endswith(".scope"):
+        m = _SCOPE_INSTANCE_RE.match(name)
+        name = m.group(1) if m else name[: -len(".scope")]
+    elif "@" in name:
+        name = name.split("@")[0]
+    if name.startswith("app-"):
+        name = name[4:]
+    return name.replace("\\x2d", "-")
+
 
 class CGroup:
     def __init__(self, name, parent=None):
@@ -21,16 +71,9 @@ class CGroup:
         return f"{SYSFS_CGROUP_PATH}/{self.get_path()}"
     def get_sysfs_children(self):
         # read the sysfs directory to find child cgroups
-        path = self.get_sysfs_path()
         try:
-            entries = os.listdir(path)
-            children = []
-            for entry in entries:
-                entry_path = os.path.join(path, entry)
-                if os.path.isdir(entry_path):
-                    children.append(entry)
-            return children
-        except FileNotFoundError:
+            return _list_child_dirs(self.get_sysfs_path())
+        except (FileNotFoundError, NotADirectoryError):
             return []
     def build_subtree(self):
         children_names = self.get_sysfs_children()
@@ -69,20 +112,54 @@ class CGroup:
                 return usage
         except FileNotFoundError:
             return "0"
-    def get_memory_cache(self):
+    def _read_memory_stat(self):
+        """The memory.stat counters used below; 0 for any that is missing."""
+        stat = dict.fromkeys(_MEMORY_STAT_KEYS, 0)
         stat_file = os.path.join(self.get_sysfs_path(), "memory.stat")
         try:
             with open(stat_file, "r") as f:
-                lines = f.readlines()
-                for line in lines:
+                for line in f:
                     key, value = line.strip().split()
-                    if key == "file":
-                        return int(value)
-                return 0
+                    if key in stat:
+                        stat[key] = int(value)
         except FileNotFoundError:
+            pass
+        return stat
+    @staticmethod
+    def _cache_from(stat):
+        # Page cache the kernel can drop: memory.stat's "file" minus "shmem".
+        # "file" also counts tmpfs and shared memory, which cannot be dropped
+        # (only swapped, like the app's own memory), so that part has to stay
+        # in the usage figure. The counters are not read atomically: never go
+        # negative.
+        return max(0, stat["file"] - stat["shmem"])
+    def _lazyfree_from(self, stat):
+        # Memory the app handed back with MADV_FREE that the kernel has not
+        # taken yet (see cgwatch.lazyfree). Such pages sit on the file list
+        # next to the page cache, so what that list holds beyond the page
+        # cache is the most there can be -- but pages the app has since
+        # reused are still in there too. Only when that is enough to move
+        # the percentage is the real number worth its price.
+        limit = self.get_memory_limit()
+        if limit == "max" or int(limit) == 0:
             return 0
+        possible = stat["inactive_file"] + stat["active_file"] - self._cache_from(stat)
+        if possible * 100 < int(limit) * LAZYFREE_MIN_PERCENT:
+            return 0
+        measured = lazyfree.get(self.get_sysfs_path())
+        if measured is None:
+            return 0
+        return max(0, min(measured, possible))
+    def get_memory_cache(self):
+        return self._cache_from(self._read_memory_stat())
+    def get_memory_lazyfree(self):
+        return self._lazyfree_from(self._read_memory_stat())
     def get_effective_memory_usage(self):
-        return max(0, int(self.get_current_memory_usage()) - self.get_memory_cache())
+        # What the app could not do without: everything charged to it, minus
+        # what the kernel takes back for free when the cgroup runs short.
+        stat = self._read_memory_stat()
+        reclaimable = self._cache_from(stat) + self._lazyfree_from(stat)
+        return max(0, int(self.get_current_memory_usage()) - reclaimable)
     def get_percent_memory_usage(self):
         limit = self.get_memory_limit()
         usage = self.get_effective_memory_usage()
@@ -134,15 +211,23 @@ class CGroup:
         return self.cpu_usage_history.get_last_cpu_usage_percent()
     def throttled_since_last(self):
         return self.cpu_usage_history.throttled_since_last()
+    def get_owner_unit(self):
+        """Template unit of the service this scope is limited on behalf of
+        (see OWNER_XATTR), or None."""
+        try:
+            raw = os.getxattr(self.get_sysfs_path(), OWNER_XATTR)
+        except (OSError, AttributeError):
+            return None
+        return raw.decode("utf-8", "replace") or None
+
     def get_short_name(self):
-        name = self.name
-        if "@" in name:
-            name = name.split("@")[0]
-        if name.startswith("app-"):
-            name = name[4:]
-        name = name.replace("\\x2d", "-")
-        return name
-    
+        if self.name.endswith(".scope"):
+            # A followed scope is named after the app the user penned:
+            # Spotify's main process lives in "app-org.chromium.Chromium-…",
+            # which nobody would recognise.
+            return f"{short_unit_name(self.get_owner_unit() or self.name)} (scope)"
+        return short_unit_name(self.name)
+
     def __repr__(self):
         return f"CGroup(name={self.name}, children={len(self.children)})"       
 

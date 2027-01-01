@@ -1,8 +1,9 @@
 """Cross-language drift guard between ``plasmoid/contents/ui/logic.js``
 (the Plasma widget's ES5 reimplementation) and the Python it must stay in
-sync with (``humanize.naturalsize`` for byte formatting, and
+sync with (``humanize.naturalsize`` for byte formatting,
 ``cgwatch.cgroup.CGroupCPUUsageHistory`` for the CPU-percent/throttled
-delta math).
+delta math, and ``cgwatch.service.display_unit`` for how a unit name is
+shown in the add-service list).
 
 A ``humanize`` version bump, or an edit to either side's copy of the
 math, could silently desync the widget's numbers from the TUI/CLI's.
@@ -26,6 +27,7 @@ from pathlib import Path
 import humanize
 
 import cgwatch.cgroup as cgroup
+import cgwatch.service as service
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOGIC_JS = REPO_ROOT / "plasmoid" / "contents" / "ui" / "logic.js"
@@ -39,6 +41,21 @@ HUMAN_BYTES_INPUTS = [
     1234567890,               # ~1.2 GB, non-round
     2147483648,               # 2 GiB
     3298534883328,            # 3 TiB
+]
+
+# --- collapseUnit / service.display_unit input set -------------------------
+
+DISPLAY_UNIT_INPUTS = [
+    "app-foo@1234abcd.service",
+    "app-firefox\\x2desr@3e2f8b91.service",
+    "app-foo@.service",
+    "plain.service",
+    "app-com.google.Chrome-1234.scope",
+    "app-signal\\x2ddesktop-77.scope",
+    "app-com.google.Chrome-.scope",
+    "run-p12-i34.scope",
+    "init.scope",
+    "claude.slice",
 ]
 
 # --- cpuPercentFrom / throttledDelta sample pairs --------------------------
@@ -80,10 +97,14 @@ def _build_node_harness(tmp_dir: Path) -> Path:
 'use strict';
 var L = require(%(logic_path)s);
 var inputs = %(inputs)s;
+var units = %(units)s;
 var cases = %(cases)s;
-var out = { humanBytes: [], cpu: {} };
+var out = { humanBytes: [], cpu: {}, collapseUnit: [] };
 for (var i = 0; i < inputs.length; i++) {
     out.humanBytes.push(L.humanBytes(inputs[i]));
+}
+for (var j = 0; j < units.length; j++) {
+    out.collapseUnit.push(L.collapseUnit(units[j]));
 }
 for (var name in cases) {
     var prev = cases[name][0];
@@ -99,6 +120,7 @@ console.log(JSON.stringify(out));
 """ % {
         "logic_path": json.dumps(str(LOGIC_JS)),
         "inputs": json.dumps(HUMAN_BYTES_INPUTS),
+        "units": json.dumps(DISPLAY_UNIT_INPUTS),
         "cases": json.dumps(CPU_CASES),
     }
     path = tmp_dir / "parity_harness.js"
@@ -148,6 +170,13 @@ class LogicJsParityTests(unittest.TestCase):
         for n, js_value in zip(HUMAN_BYTES_INPUTS, js_values):
             with self.subTest(n=n):
                 self.assertEqual(js_value, humanize.naturalsize(n))
+
+    def test_collapse_unit_matches_display_unit(self):
+        js_values = self.node_result["collapseUnit"]
+        self.assertEqual(len(js_values), len(DISPLAY_UNIT_INPUTS))
+        for name, js_value in zip(DISPLAY_UNIT_INPUTS, js_values):
+            with self.subTest(name=name):
+                self.assertEqual(js_value, service.display_unit(name))
 
     def test_cpu_percent_and_throttled_normal_delta_match_exactly(self):
         """The one case that actually guards PERIOD_USEC drift: a normal

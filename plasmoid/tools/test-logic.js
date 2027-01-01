@@ -90,9 +90,29 @@ const CFG = { helperCommand: "cgwatch-cli" };
     const cmdDefault = L.buildDumpCommand({}, "tok-8");
     eq(cmdDefault, "CGWATCH_POLL=tok-8 cgwatch-cli dump", "dump command falls back to cgwatch-cli when helperCommand unset");
 
+    // The routine poll skips the add-service candidate list; only the Add
+    // page asks for it (plain "dump", which is also all an older helper knows).
+    eq(L.buildDumpCommand(CFG, "tok-7", true), "CGWATCH_POLL=tok-7 cgwatch-cli dump --no-candidates",
+       "dump command: skipCandidates appends --no-candidates");
+    eq(L.buildDumpCommand(CFG, "tok-7", false), "CGWATCH_POLL=tok-7 cgwatch-cli dump",
+       "dump command: skipCandidates=false asks for candidates");
+
     const un = L.buildUnlimitCommand("app-firefox\\x2desr@.service", CFG, "tok-9");
     eq(un, "CGWATCH_POLL=tok-9 cgwatch-cli unlimit " + L.shq("app-firefox\\x2desr@.service"),
        "unlimit command shape");
+}
+
+// ---- collapseUnit (mirrors display_unit() in cgwatch/service.py) ----
+{
+    eq(L.collapseUnit("app-foo@1234abcd.service"), "app-foo@….service", "collapseUnit: service instance uuid");
+    eq(L.collapseUnit("app-firefox\\x2desr@3e2f8b91.service"), "app-firefox\\x2desr@….service",
+       "collapseUnit: escaped dash kept");
+    eq(L.collapseUnit("app-com.google.Chrome-1234.scope"), "app-com.google.Chrome-….scope", "collapseUnit: scope pid");
+    eq(L.collapseUnit("app-com.google.Chrome-.scope"), "app-com.google.Chrome-.scope",
+       "collapseUnit: scope prefix form unchanged");
+    eq(L.collapseUnit("run-p12-i34.scope"), "run-p12-i34.scope", "collapseUnit: scope without trailing pid unchanged");
+    eq(L.collapseUnit("plain.service"), "plain.service", "collapseUnit: plain service unchanged");
+    eq(L.collapseUnit(undefined), "", "collapseUnit: undefined -> empty string");
 }
 
 // ---- buildApplyCommand: flag omission + real-shell argv capture ----
@@ -300,7 +320,8 @@ const CFG = { helperCommand: "cgwatch-cli" };
 // ---- computeRows: no-undefined/no-null invariant, sorting, sentinels ----
 const ROW_FIELDS = [
     "name", "unit", "short_name", "description", "memory_current", "memory_max",
-    "memory_percent", "memory_effective", "memory_cache", "cpu_quota_percent", "usage_usec",
+    "memory_percent", "memory_effective", "memory_cache", "memory_lazyfree",
+    "cpu_quota_percent", "usage_usec",
     "nr_periods", "nr_throttled", "throttled_usec", "cpu_percent", "throttled_delta",
     "edit_prefill_memory", "edit_prefill_cpu",
 ];
@@ -360,6 +381,22 @@ function assertRowsWellFormed(rows, label) {
     const { rows: noNewFieldsRows } = L.computeRows(noNewFieldsDump, null, {});
     eq(noNewFieldsRows[0].memory_effective, 0, "computeRows: memory_effective defaults to 0 when absent from the dump");
     eq(noNewFieldsRows[0].memory_cache, 0, "computeRows: memory_cache defaults to 0 when absent from the dump");
+    eq(noNewFieldsRows[0].memory_lazyfree, 0, "computeRows: memory_lazyfree defaults to 0 when absent from the dump");
+
+    // memory_lazyfree (MADV_FREE'd memory the kernel has not taken yet):
+    // passed through like memory_cache, and named in the tooltip only when
+    // there is any.
+    const lazyDump = { cgroups: [{ name: "app-firefox@x.service", memory_percent: 30,
+                                   memory_current: 17000000000, memory_cache: 1000000000,
+                                   memory_lazyfree: 2700000000, cpu_stat: {} }] };
+    const { rows: lazyRows } = L.computeRows(lazyDump, null, {});
+    eq(lazyRows[0].memory_lazyfree, 2700000000, "computeRows: memory_lazyfree passed through verbatim from the dump");
+    eq(L.memoryBreakdown(17000000000, 1000000000, 2700000000), "17.0 GB total (1.0 GB cache, 2.7 GB lazily freed)",
+       "memoryBreakdown: names lazily freed memory when there is some");
+    eq(L.memoryBreakdown(17000000000, 1000000000, 0), "17.0 GB total (1.0 GB cache)",
+       "memoryBreakdown: no lazily-freed part when it is 0");
+    eq(L.memoryBreakdown(17000000000, 1000000000, undefined), "17.0 GB total (1.0 GB cache)",
+       "memoryBreakdown: no lazily-freed part when the role is missing (older helper)");
 
     // J4: secondary tie-break by name when memory_percent is equal --
     // otherwise rows at e.g. exactly 0% reorder from poll to poll purely

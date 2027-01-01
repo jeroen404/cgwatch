@@ -98,7 +98,7 @@ class DumpTests(unittest.TestCase):
         self._patches = [
             mock.patch.object(cgroup, "SYSFS_CGROUP_PATH", str(self.root)),
             mock.patch.object(
-                service, "list_running_services",
+                service, "list_running_units",
                 lambda: [
                     "app-firefox@abc.service",
                     "app-code@xyz.service",
@@ -138,6 +138,10 @@ class DumpTests(unittest.TestCase):
         self.assertEqual(entry["memory_effective"], 1073741824 - 800000000)
         self.assertIsInstance(entry["memory_effective"], int)
         self.assertIsInstance(entry["memory_cache"], int)
+        # No file-list counters in this fixture: nothing lazily freed, and
+        # nothing measured.
+        self.assertEqual(entry["memory_lazyfree"], 0)
+        self.assertIsInstance(entry["memory_lazyfree"], int)
         self.assertEqual(entry["memory_max"], 2147483648)
         # memory_percent is now effective (current - cache) / max * 100,
         # not the raw 50% current/max would give.
@@ -174,6 +178,54 @@ class DumpTests(unittest.TestCase):
         self.assertEqual(candidates[0]["description"], "Desc(app-code@xyz.service)")
         self.assertEqual(candidates[1]["template"], "app-ghost@.service")
         self.assertEqual(candidates[1]["memory_current"], 0)
+
+    def test_no_candidates_flag_omits_the_key_and_never_builds_them(self):
+        with mock.patch.object(service, "candidate_services",
+                                side_effect=AssertionError("must not be built")):
+            code, result = _run_cli(["dump", "--no-candidates"])
+        self.assertEqual(code, 0)
+        self.assertEqual(result["schema"], 1)
+        self.assertEqual(result["kind"], "dump")
+        self.assertTrue(result["ok"])
+        # Absent, not empty: "did not look" is not "nothing to add".
+        self.assertNotIn("candidates", result)
+        self.assertEqual([c["name"] for c in result["cgroups"]], ["app-firefox@abc.service"])
+
+    def test_plain_dump_still_carries_candidates(self):
+        # What a widget from before --no-candidates existed still calls.
+        code, result = _run_cli(["dump"])
+        self.assertIsInstance(result["candidates"], list)
+
+
+class ScopeEntryTests(unittest.TestCase):
+    """A memory-limited scope is dumped like a service: `unit` is the
+    dash-prefix form its drop-in would go under, the name is tagged."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        _write_cgroup(self.root, "app-esc-1234.scope",
+                      memory_max="2147483648", memory_current="1000")
+        for p in (
+            mock.patch.object(cgroup, "SYSFS_CGROUP_PATH", str(self.root)),
+            mock.patch.object(service, "list_running_units", lambda: ["app-esc-1234.scope"]),
+            mock.patch.object(service, "get_description", lambda name: ""),
+            mock.patch.object(service, "read_dropin", lambda unit: {}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_scope_entry(self):
+        code, result = _run_cli(["dump"])
+        self.assertEqual(code, 0)
+        (entry,) = result["cgroups"]
+        self.assertEqual(entry["name"], "app-esc-1234.scope")
+        self.assertEqual(entry["unit"], "app-esc-.scope")
+        self.assertEqual(entry["short_name"], "esc (scope)")
+        self.assertEqual(entry["edit_prefill"], {"memory": "2G", "cpu": "max"})
+        # Already limited, so not offered again.
+        self.assertEqual(result["candidates"], [])
 
 
 class CGroupEntryNullHandlingTests(unittest.TestCase):
