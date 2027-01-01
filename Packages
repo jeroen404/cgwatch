@@ -38,3 +38,23 @@ Description: CGroup Memory Watcher and TUI
  Includes a daemon (cgwatcherd) for desktop notifications on high memory usage
  and a TUI application (cgwatcher) for real-time monitoring.
 
+Package: cgwatch
+Version: 0.5.0-1
+Architecture: all
+Maintainer: Jeroen <jeroen@404.eu>
+Installed-Size: 256
+Depends: python3-humanize, python3-textual, python3:any, init-system-helpers (>= 1.52), libnotify-bin
+Suggests: plasma-workspace
+Filename: pool/cgwatch_0.5.0-1_all.deb
+Size: 70144
+MD5sum: e081dd95917b4bc7339c875029138e33
+SHA1: d5df901d4d89dfcb267533defd34a826f91cf847
+SHA256: 62eb54180efb63845fb97d881fa9da4c809a559a224344e7805c753884fef4ad
+Section: utils
+Priority: optional
+Homepage: https://github.com/jeroen404/cgwatch
+Description: CGroup Memory Watcher and TUI
+ A tool to monitor cgroup memory usage and CPU quotas.
+ Includes a daemon (cgwatcherd) for desktop notifications on high memory usage
+ and a TUI application (cgwatcher) for real-time monitoring.
+
